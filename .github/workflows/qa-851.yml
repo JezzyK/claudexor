@@ -1,0 +1,785 @@
+name: QA 851 on main (disposable)
+
+# Only a push to a qa/851-* branch starts this, and it never becomes part of #851. The pushed
+# commit only puts this QA wrapper on top of the test snapshot, a merge of #851 and main. Every job
+# leaves that commit for the snapshot, checked by commit and tree, before it installs or runs
+# anything.
+on:
+  push:
+    branches: ["qa/851-*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  EXPECTED_CANDIDATE: "aa8261f872a9fe0074d552b31e9ac08f5227e2ea"
+  EXPECTED_TREE: "4223de566c02171ccf6acd1f98740795f3139757"
+  PR_SHA: "b7a78319c07403efa7545b5ea0ef26497b925bcd"
+  BASE_SHA: "f08210f7a95c7fe6b42149fe9fc71f9cb297e682" # main including #852, #856 and #858
+
+jobs:
+  scan:
+    name: Scan the outgoing range and both trees
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the scan and the concept gate walk commits and release tags
+          persist-credentials: false
+
+      - &snapshot
+        name: Leave this commit for the exact test snapshot
+        id: snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$1"; exit 1; }
+          parents() { git show -s --format=%P "$1"; }
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/qa/851-* ]] || die "only a push to a qa/851-* branch may run this"
+          [[ "$EXPECTED_CANDIDATE" =~ ^[0-9a-f]{40}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]] || die "the expected commit and tree are not filled in"
+          [[ "$(parents "$GITHUB_SHA")" == "$EXPECTED_CANDIDATE" ]] || die "the pushed commit does not sit directly on the snapshot"
+          [[ "$(git diff --name-status "$EXPECTED_CANDIDATE" "$GITHUB_SHA")" == $'A\t.github/qa-851-controls.py\nA\t.github/workflows/qa-851.yml' ]] || die "unexpected QA wrapper contents"
+          read -r first second rest <<<"$(parents "$EXPECTED_CANDIDATE")"
+          [[ "$first" == "$PR_SHA" && "$second" == "$BASE_SHA" && -z "$rest" ]] || die "unexpected snapshot parents"
+          git checkout --quiet --detach "$EXPECTED_CANDIDATE"
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_CANDIDATE" && "$(git rev-parse 'HEAD^{tree}')" == "$EXPECTED_TREE" ]] || die "unexpected commit or tree"
+          [[ -z "$(git status --porcelain --untracked-files=all)" ]] || die "the checkout is not clean"
+          echo "snapshot $EXPECTED_CANDIDATE, tree $EXPECTED_TREE, parents $first $second"
+
+      - &node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.24.0"
+
+      - name: Publication scan before any install
+        run: |
+          scanner="$RUNNER_TEMP/betterleaks/betterleaks"
+          node scripts/provision-betterleaks.mjs --dest "$scanner"
+          export CLAUDEXOR_BETTERLEAKS_PATH="$scanner"
+          node scripts/publication-scan.mjs --repo . --range "$BASE_SHA..$GITHUB_SHA" --tree "$GITHUB_SHA"
+          node scripts/publication-scan.mjs --repo . --range "$BASE_SHA..$EXPECTED_CANDIDATE" --tree "$EXPECTED_CANDIDATE"
+
+  node:
+    needs: scan
+    name: Release gate and controls (Node 24.24.0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - *checkout
+      - *snapshot
+      - *node
+      - name: Prepare test scanner
+        run: |
+          scanner="$RUNNER_TEMP/betterleaks/betterleaks"
+          node scripts/provision-betterleaks.mjs --dest "$scanner"
+          echo "CLAUDEXOR_BETTERLEAKS_PATH=$scanner" >> "$GITHUB_ENV"
+      - &pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - &install
+        name: Install dependencies
+        id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: Release gate
+        id: gate
+        run: |
+          unset GITHUB_TOKEN GH_TOKEN
+          pnpm release:verify:node 2>&1 | tee "$RUNNER_TEMP/qa-851-release-node.log"
+
+      # The canonical && chain stops at a failed vendor-source read; keep that step red.
+      - name: Diagnose the checks after a vendor freshness source failure
+        if: ${{ !cancelled() && steps.gate.outcome == 'failure' }}
+        timeout-minutes: 15
+        run: |
+          if ! grep -Eq '^\{.*"kind":"newest",.*"status":"failed",' "$RUNNER_TEMP/qa-851-release-node.log"; then
+            echo 'No vendor freshness source failure in the release gate log; no diagnostic tail.'
+            exit 0
+          fi
+          unset GITHUB_TOKEN GH_TOKEN
+          echo 'Additional evidence only; the failed release gate is unchanged.'
+          status=0
+          for check in \
+            'node scripts/mcp-cli-parity-check.mjs' \
+            'node scripts/artifact-text-parity-check.mjs' \
+            'node scripts/fixture-freshness-check.mjs' \
+            'pnpm fixtures:swift:check' \
+            'pnpm fixtures:runtime-update:check' \
+            'pnpm release:workflow:check' \
+            'pnpm format:check' \
+            'pnpm canary'; do
+            echo "::group::$check"
+            code=0
+            bash -c "$check" || code=$?
+            echo "Diagnostic exit: $code"
+            echo '::endgroup::'
+            if (( code != 0 )); then status=1; fi
+          done
+          exit "$status"
+
+      - name: Nine paired regression controls in the disposable checkout
+        if: ${{ !cancelled() && (steps.gate.outcome == 'failure' || steps.gate.outcome == 'success') }}
+        timeout-minutes: 18
+        run: |
+          git show "$GITHUB_SHA:.github/qa-851-controls.py" > "$RUNNER_TEMP/qa-851-controls.py"
+          python3 "$RUNNER_TEMP/qa-851-controls.py" --tree "$EXPECTED_TREE"
+
+  cursor-itest:
+    needs: scan
+    name: Cursor integration script (phases A, C, D, F)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *snapshot
+      - *node
+      - *pnpm
+      - *install
+      - name: Build
+        run: pnpm build
+
+      # The scripted phases name only fake harnesses; B and E are manual and stay out. An empty
+      # environment and a new HOME keep out whatever the runner itself has.
+      - name: Run in a disposable home
+        run: |
+          home="$(mktemp -d /tmp/cx851.XXXXXX)"
+          env -i HOME="$home" PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" LANG=C.UTF-8 node scripts/cursor-itest.mjs
+
+  windows:
+    needs: scan
+    name: Worktree registrations (${{ matrix.runner }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, node: "24.15.0" }
+          - { runner: windows-latest, node: "24.24.0" }
+    # CI's shell and the runner's own TEMP: the failed comparisons had its short name, RUNNER~1.
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      LANG: C
+    steps:
+      - *checkout
+      - *snapshot
+      - *pnpm
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+      - *install
+      - name: Build
+        id: build
+        env:
+          CLAUDEXOR_SKIP_WIN32_CONPTY_BUILD: "1" # these tests need no ConPTY helper, so no MSVC
+        run: pnpm build
+
+      # Vitest also succeeds when a path or a title matches nothing, so each step looks for its
+      # named cases among the passed ones.
+      - name: Preparation maintenance, whole file
+        run: |
+          "TEMP=$env:TEMP"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/qa-851" | Out-Null
+          $json = "$env:RUNNER_TEMP/qa-851/maintenance.json"
+          node node_modules/vitest/vitest.mjs run packages/workspace/src/preparation-maintenance.test.ts --maxWorkers=2 --reporter=verbose --reporter=json "--outputFile.json=$json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $passed = ((Get-Content -Raw $json | ConvertFrom-Json).testResults.assertionResults | Where-Object status -eq "passed").title
+          foreach ($case in "early: ", "complete: ") { if (-not ($passed -like "$case*")) { throw "no passed case: $case" } }
+
+      - name: Manager and purge registrations
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $cases = @(
+            "cleans up an orphan by ids alone"
+            "purges only the owned isolated worktree"
+            "keeps the candidate branch clone-local"
+            "keeps a locked worktree, its registration"
+            "records the project folder's repository before Git changes it"
+            "drops a registration and branch left behind" # ends with the new negative
+          )
+          $json = "$env:RUNNER_TEMP/qa-851/registrations.json"
+          node node_modules/vitest/vitest.mjs run packages/workspace/src/manager.test.ts packages/workspace/src/thread-tree-purge.test.ts -t ($cases -join "|") --maxWorkers=2 --reporter=verbose --reporter=json "--outputFile.json=$json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $passed = ((Get-Content -Raw $json | ConvertFrom-Json).testResults.assertionResults | Where-Object status -eq "passed").title
+          foreach ($case in $cases) { if (-not ($passed -like "$case*")) { throw "no passed case: $case" } }
+
+      # A separate run of the two cases that failed on Windows, with a preload that only reads. It
+      # makes its own directories; the steps above are the result for the unmodified code.
+      - name: Record the paths that expectRegistered compares
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false # print the record after a failed run too
+          $dir = "$env:RUNNER_TEMP/qa-851".Replace("\", "/")
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          @'
+          // Writes one line per comparison in test-support/worktree-state.ts: Git's raw list, then the
+          // bigint stats that follow it, in order: the expected directory first, the listed ones after
+          // it. Calls and results pass through unchanged.
+          const childProcess = require("node:child_process");
+          const fs = require("node:fs");
+          const { execFileSync } = childProcess;
+          const { appendFileSync, realpathSync, statSync } = fs;
+          const attempt = (read, path) => {
+            try {
+              return read(path);
+            } catch (error) {
+              return error.code;
+            }
+          };
+          let comparison;
+          childProcess.execFileSync = function (file, args, ...rest) {
+            const output = execFileSync.call(this, file, args, ...rest);
+            const call = Array.isArray(args) ? args.slice(2).join(" ") : "";
+            if (file === "git" && call === "worktree list --porcelain -z") {
+              const current = (comparison = { raw: String(output), stats: [] });
+              // The helper is synchronous, so it has finished before the next microtask.
+              queueMicrotask(() => {
+                comparison = undefined;
+                appendFileSync(process.env.QA_OBSERVED, JSON.stringify(current) + "\n");
+              });
+            }
+            return output;
+          };
+          fs.statSync = function (path, options) {
+            const stats = statSync.call(this, path, options);
+            if (comparison && options?.bigint)
+              comparison.stats.push({
+                path,
+                realpath: attempt(realpathSync, path),
+                native: attempt(realpathSync.native, path),
+                dev: String(stats?.dev),
+                ino: String(stats?.ino),
+              });
+            return stats;
+          };
+          require("node:module").syncBuiltinESMExports();
+          '@ | Set-Content "$dir/observer.cjs"
+          $env:QA_OBSERVED = "$dir/comparisons.jsonl"
+          $env:NODE_OPTIONS = "--require=`"$dir/observer.cjs`""
+          node node_modules/vitest/vitest.mjs run packages/workspace/src/preparation-maintenance.test.ts -t "(early|complete): " --pool=forks --maxWorkers=1
+          $code = $LASTEXITCODE
+          $comparisons = @(Get-Content $env:QA_OBSERVED -ErrorAction Ignore | ForEach-Object { ConvertFrom-Json $_ })
+          $record = foreach ($thread in "early", "done") {
+            $records = @($comparisons | Where-Object { $_.stats.Count -gt 1 -and $_.stats[0].path -like "*threads?${thread}?tree" })
+            if ($records.Count -ne 2) { throw "expected a before and after comparison for $thread, saw $($records.Count)" }
+            foreach ($seen in $records) {
+            $expected, $listed = $seen.stats
+            # The helper's own rule: the same file ID, or the same native path where there is none.
+            $git = $listed | Where-Object {
+              if ($expected.ino -notmatch '^\d+$' -or $_.ino -notmatch '^\d+$') { $false }
+              elseif ($expected.ino -ne "0" -and $_.ino -ne "0") { $_.dev -eq $expected.dev -and $_.ino -eq $expected.ino }
+              else { $_.native -ceq $expected.native }
+            } | Select-Object -First 1
+            [pscustomobject]@{ thread = $thread; expected = $expected; git = $git; raw = $seen.raw }
+            }
+          }
+          '```json', ($record | ConvertTo-Json -Depth 4), '```' | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          $missing = ($record | Where-Object { -not $_.git }).thread
+          if ($missing) { throw "not observed: $missing" }
+          exit $code
+
+      - name: Late root failure on an inherited pipe with native cleanup reporting
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $json = "$env:RUNNER_TEMP/qa-851/drain.json"
+          node node_modules/vitest/vitest.mjs run packages/cli/src/run-codex-drain-detail.integration.test.ts -t 'rejects a finite late root error|rejects late root' --maxWorkers=1 --reporter=verbose --reporter=json "--outputFile.json=$json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content -Raw $json | ConvertFrom-Json).numPassedTests -ne 9) { throw 'incomplete late root matrix' }
+
+      - name: Writer birth identity and built daemon lifecycle (credential-free native processes)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >
+          pnpm vitest run packages/daemon/src/writer-lease-pid-reuse.test.ts
+          packages/cli/src/claudexord-writer-birth.test.ts --passWithNoTests=false
+
+      - name: Codex completed-answer and cleanup boundary (credential-free native processes)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >
+          pnpm vitest run packages/harness-codex/src/app-server-cleanup.test.ts
+          packages/harness-codex/src/app-server-cleanup-native.test.ts
+          packages/orchestrator/src/codex-cleanup-review.test.ts --passWithNoTests=false
+
+      - name: Preparation-stop accounting and CLI purge refusals
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false # check both groups even on a red exit
+          $dir = "$env:RUNNER_TEMP/qa-851"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          function Read-PassedCases($file, $report, $filter) {
+            node node_modules/vitest/vitest.mjs run $file -t $filter --maxWorkers=1 --reporter=verbose --reporter=json "--outputFile.json=$report" | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Vitest failed for $file (exit $LASTEXITCODE)" }
+            (Get-Content -Raw -LiteralPath $report | ConvertFrom-Json).testResults.assertionResults | Where-Object status -eq 'passed'
+          }
+          function Check-Cases($file, $report, $cases) {
+            $filter = ($cases | ForEach-Object { [regex]::Escape($_) + '$' }) -join '|'
+            $passed = @(Read-PassedCases $file $report $filter)
+            if ($passed.Count -ne $cases.Count) { throw "expected $($cases.Count) passed cases in $file, saw $($passed.Count)" }
+            foreach ($case in $cases) {
+              if (@($passed | Where-Object title -ceq $case).Count -ne 1) { throw "no unique passed case: $case" }
+            }
+          }
+          $failures = @()
+          try {
+            # Vitest's $what interpolation can quote and truncate the title.
+            $group = "a stopped preparation's lease and completion (#694)"
+            $passed = @(Read-PassedCases 'packages/orchestrator/src/attemptUsage.test.ts' "$dir/preparation-accounting.json" ([regex]::Escape($group)))
+            $accounting = @($passed | Where-Object { $_.ancestorTitles -ccontains $group })
+            if ($passed.Count -ne 3 -or $accounting.Count -ne 3) {
+              throw "expected three passed cases in $group, saw $($accounting.Count) of $($passed.Count)"
+            }
+            foreach ($prefix in 'an ordinary error', 'a confirmed stop cancels', 'an unconfirmed stop cancels') {
+              $beginning = '^\s*[''"]?' + [regex]::Escape($prefix)
+              if (@($accounting | Where-Object title -cmatch $beginning).Count -ne 1) {
+                throw "no unique passed case in ${group}: $prefix"
+              }
+            }
+          } catch { $failures += "$_" }
+          try {
+            Check-Cases 'packages/cli/src/thread-purge-refusal.test.ts' "$dir/cli-purge-refusals.json" @(
+              'keeps a locked worktree, its registration and branch pending until it is unlocked'
+              'keeps the cleanup pending when the repository moved without a relink, until Git repairs it'
+              'finishes a moved repository''s ref-locked cleanup there, not in a repository now at the old path'
+              'syncs the moved repository it cleaned, also when a restart replays the completed cleanup'
+            )
+          } catch { $failures += "$_" }
+          if ($failures.Count) { throw ($failures -join "`n") }
+
+      # Separate from the Vitest gate above. Both fixtures use this build and the runner's
+      # unmodified TEMP. The old spelling can demonstrate a still-pending product cleanup.
+      - name: Observe the moved-project purge with both fixture spellings
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false # retain both observations even on an error
+          $dirty = git --no-optional-locks status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'move probe needs a clean candidate' }
+          $dir = "$env:RUNNER_TEMP/qa-851"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $probe = "$env:RUNNER_TEMP/qa-851-purge-move.mjs"
+          Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue
+          @'
+          import assert from 'node:assert/strict';
+          import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { dirname, join, resolve } from 'node:path';
+          import { pathToFileURL } from 'node:url';
+
+          const [variant, report, candidate] = process.argv.slice(2);
+          const checkout = process.cwd();
+          const load = (file) => import(pathToFileURL(join(checkout, 'packages', file)).href);
+          const record = { variant, candidate, node: process.version, temp: tmpdir(), stages: {} };
+          const pathRead = (read, path) => {
+            try { return { path: read(path) }; }
+            catch (error) { return { error: error.code ?? error.name }; }
+          };
+          const forms = (path) => ({ path, ordinary: pathRead(realpathSync, path), native: pathRead(realpathSync.native, path) });
+          const probeTree = (path) => {
+            const gitFile = join(path, '.git');
+            const kind = lstatSync(gitFile, { throwIfNoEntry: false });
+            return {
+              path, exists: !!lstatSync(path, { throwIfNoEntry: false }),
+              parentExists: !!lstatSync(dirname(path), { throwIfNoEntry: false }),
+              git: kind?.isFile() ? readFileSync(gitFile, 'utf8').trimEnd() : kind ? { regularFile: false } : null,
+            };
+          };
+
+          async function observe() {
+            assert.equal(process.platform, 'win32');
+            assert.ok(variant === 'legacy' || variant === 'native');
+            const root = realpathSync(mkdtempSync(join(record.temp, 'cx-purge-refusal-')));
+            let store, graph;
+            try {
+              // Same fixture roots/config and store/CLI owners as thread-purge-refusal.test.ts.
+              // Keep no ambient credentials, Git settings, or engine state when importing them.
+              const keep = ['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'TEMP', 'TMP', 'LANG'];
+              for (const key of Object.keys(process.env)) if (!keep.includes(key.toUpperCase())) delete process.env[key];
+              const home = join(root, 'home');
+              mkdirSync(home);
+              Object.assign(process.env, {
+                HOME: home, USERPROFILE: home, CLAUDEXOR_CONFIG_DIR: join(root, 'config'),
+                GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+              });
+              process.chdir(root);
+              const { EngineStore, createSqlDaemonServices, createPartition, setGlobalGenerationInTx } = await load('daemon/dist/index.js');
+              const { projectRuntimeDir, ownedProjectRuntimeDir } = await load('util/dist/index.js');
+              const { ensureThreadWorktree, git } = await load('workspace/dist/index.js');
+              const { projectRemovalService } = await load('cli/dist/project-removal.js');
+              const { sqlActivityRecords } = await load('cli/dist/sql-daemon-queries.js');
+              const { threadPurgeEffect, threadPurgeOwner } = await load('cli/dist/thread-purge.js');
+              const noProjectRoot = join(root, 'no-project');
+              store = await EngineStore.open({ daemonDir: join(root, 'daemon'), workerEntry: join(checkout, 'packages/daemon/dist/store/flusher-worker.js') });
+              graph = createSqlDaemonServices(store, { purgeFiles: threadPurgeEffect(noProjectRoot) });
+              store.transaction(() => setGlobalGenerationInTx(store, createPartition(store, 'global').pid));
+
+              record.fixtureRoot = forms(root);
+              const parent = variant === 'native' ? realpathSync.native(root) : root;
+              const input = join(parent, 'project');
+              const moved = join(parent, 'project-moved');
+              mkdirSync(input);
+              writeFileSync(join(input, 'USER-SENTINEL'), 'user data must remain');
+              const { project } = graph.threads.registerProject({ root: input, clientId: 'test', idempotencyKey: input });
+              const { id } = graph.threads.createThread({ repoRoot: project.root, workspace: 'isolated' });
+              const tree = await ensureThreadWorktree(project.root, id);
+              graph.threads.setThreadWorktree(id, tree.path, tree.baseSha);
+              writeFileSync(join(tree.path, 'UNMERGED'), 'thread-owned change');
+              graph.threads.trashThread(id);
+              const saved = graph.threads.getThread(id);
+              const savedRoot = saved?.repo?.root;
+              Object.assign(record, { projectRoot: project.root, savedThreadRepoRoot: savedRoot,
+                savedWorktreePath: saved?.workspace.worktree_path, treePath: tree.path, movedRoot: moved });
+              assert.ok(savedRoot && saved?.workspace.worktree_path === tree.path, 'missing saved thread binding');
+              const ref = `refs/heads/claudexor/thread-${id}`;
+
+              async function snap(phase, repo) {
+                const runtime = projectRuntimeDir(savedRoot);
+                const derived = join(ownedProjectRuntimeDir(savedRoot, 'threads'), id, 'tree');
+                const stage = record.stages[phase] = { project: forms(project.root), threadRepo: forms(savedRoot),
+                  repoOnDisk: forms(repo), runtime, actual: probeTree(tree.path), derived: probeTree(derived),
+                  obligations: graph.obligations.open().map(({ kind, key, state, payload }) => ({ kind, key, state, repository: payload?.repository ?? null })) };
+                assert.equal(readFileSync(join(repo, 'USER-SENTINEL'), 'utf8'), 'user data must remain');
+                const list = stage.worktreeList = await git(repo, ['worktree', 'list', '--porcelain', '-z']);
+                const branch = stage.branchRead = await git(repo, ['show-ref', '--verify', '--quiet', ref]);
+                assert.equal(list.code, 0, `${phase}: cannot read Git registration`);
+                assert.ok([0, 1].includes(branch.code) && branch.stderr === '', `${phase}: cannot read Git ref`);
+                const entries = list.stdout.split('\0\0');
+                assert.equal(entries.pop(), '', `${phase}: incomplete Git worktree list`);
+                assert.ok(entries.length > 0 && entries.every((entry) => entry.startsWith('worktree ')));
+                stage.registrations = entries.map((entry) => entry.split('\0')).filter((fields) => fields[0].includes(id) || fields.includes(`branch ${ref}`));
+                stage.branchExists = branch.code === 0;
+                return stage;
+              }
+              const replay = async () => {
+                const result = await graph.recoverAfterStartup();
+                await store.flushed();
+                return result;
+              };
+              const retained = (s) => s.actual.exists && s.actual.git?.startsWith?.('gitdir: ') &&
+                s.branchExists && s.registrations.length === 1 && s.registrations[0].includes(`HEAD ${tree.baseSha}`) &&
+                s.registrations[0].includes(`branch ${ref}`) && readFileSync(join(tree.path, 'UNMERGED'), 'utf8') === 'thread-owned change';
+              const before = await snap('beforeRename', project.root);
+              assert.ok(retained(before) && before.derived.git === before.actual.git, 'bad baseline');
+              renameSync(project.root, moved);
+              const renamed = await snap('afterRename', moved);
+              assert.ok(retained(renamed), 'rename lost the fixture');
+              record.namespaceChanged = before.runtime !== renamed.runtime;
+              record.savedSpellingEqualsNative = savedRoot === before.threadRepo.native.path;
+              const { finishPurge } = threadPurgeOwner(graph.threads, noProjectRoot, graph.purgeFiles);
+              record.removal = await projectRemovalService(graph.threads, () => sqlActivityRecords(store), finishPurge)(project.id, { trashedThreads: 'purge' });
+              record.replayBeforeRepair = await replay();
+              record.repair = await git(moved, ['worktree', 'repair']);
+              const repaired = await snap('afterRepair', moved);
+              assert.equal(record.repair.code, 0, 'git worktree repair failed');
+              const link = record.repairedCommonDir = await git(tree.path, ['rev-parse', '--git-common-dir']);
+              assert.equal(link.code, 0, 'repaired tree cannot resolve its repository');
+              assert.equal(realpathSync.native(resolve(tree.path, link.stdout.trim())), realpathSync.native(join(moved, '.git')));
+              assert.ok(retained(repaired), 'repair did not preserve the registered worktree');
+              record.replayAfterRepair = await replay();
+              const final = await snap('afterReplay', moved);
+
+              assert.equal(renamed.runtime, repaired.runtime, 'Git repair changed the recomputed namespace');
+              if (variant === 'native') assert.ok(!record.namespaceChanged, 'native fixture changed namespace');
+              const legacyMiss = variant === 'legacy' && record.namespaceChanged && renamed.derived.git === null && repaired.derived.git === null;
+              const reason = legacyMiss ? 'is gone or in no Git repository' : 'git worktree repair';
+              const [first] = record.removal.purgedThreads;
+              assert.equal(record.removal.purgedThreads.length, 1);
+              assert.ok(first.threadId === id && first.cleanup === 'pending' && first.cleanupError?.includes(reason), 'unexpected initial cleanup receipt');
+              const pending = (r, why) => {
+                assert.deepEqual(r.completed, []);
+                assert.deepEqual(r.unhandled, []);
+                assert.equal(r.failed.length, 1);
+                const [entry] = r.failed;
+                assert.ok(entry.kind === 'purge_fs' && entry.key === id && entry.error.includes(why), 'unexpected replay refusal');
+              };
+              pending(record.replayBeforeRepair, reason);
+              if (legacyMiss) {
+                pending(record.replayAfterRepair, reason);
+                assert.ok(retained(final) && final.obligations.some((row) => row.kind === 'purge_fs' && row.key === id && row.state === 'pending'));
+                record.observation = 'legacy_namespace_changed_cleanup_still_pending';
+              } else {
+                assert.deepEqual(record.replayAfterRepair, { completed: [{ kind: 'purge_fs', key: id }], failed: [], unhandled: [] });
+                assert.ok(!final.actual.exists && !final.actual.parentExists && !final.branchExists && final.registrations.length === 0 && final.obligations.length === 0);
+                record.observation = variant === 'native' ? 'native_fixture_cleanup_completed'
+                  : record.savedSpellingEqualsNative ? 'legacy_namespace_miss_not_observed_same_spelling' : 'legacy_namespace_miss_not_observed';
+              }
+            } finally {
+              process.chdir(checkout);
+              try { await graph?.close(); } finally { await store?.close(); }
+              rmSync(root, { recursive: true, force: true });
+            }
+          }
+
+          try { await observe(); }
+          catch (error) {
+            record.error = error?.message ?? String(error);
+            process.exitCode = 1;
+          } finally {
+            writeFileSync(report, JSON.stringify(record) + '\n');
+            console.log(`${variant}: ${record.error ?? record.observation}`);
+          }
+          '@ | Set-Content -LiteralPath $probe -Encoding utf8NoBOM
+          $failures = @()
+          foreach ($variant in 'legacy', 'native') {
+            node $probe $variant "$dir/purge-move-$variant.json" $env:EXPECTED_CANDIDATE
+            if ($LASTEXITCODE -ne 0) { $failures += "$variant probe failed (exit $LASTEXITCODE)" }
+          }
+          $dirty = git --no-optional-locks status --porcelain --untracked-files=all
+          if ($LASTEXITCODE -ne 0 -or $dirty) { $failures += 'candidate not clean after move probe' }
+          if ($failures.Count) { throw ($failures -join "`n") }
+
+      - name: Keep the reports and the record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-851-${{ matrix.runner }}-node-${{ matrix.node }}
+          path: ${{ runner.temp }}/qa-851
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-app:
+    needs: scan
+    name: App tests and opt-in renders (macOS 26)
+    runs-on: macos-26
+    timeout-minutes: 65
+    steps:
+      - *checkout
+      - *snapshot
+      - *node # some App tests start a real Node process
+      - *pnpm
+      - *install
+      - name: Kit tests
+        working-directory: apps/macos/ClaudexorKit
+        run: swift test
+
+      - name: App tests and build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: apps/macos/ClaudexorApp
+        run: swift test && swift build
+
+      - name: Synthetic opt-in renders in isolated Swift test processes
+        id: renders
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: apps/macos/ClaudexorApp
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/qa-851"
+          extra="$root/extra-renders"
+          home="$RUNNER_TEMP/qa-851-render-home"
+          scratch="$RUNNER_TEMP/qa-851-render-tmp"
+          mkdir -p "$home/config" "$scratch" "$extra/stream"
+          status=0
+          render() {
+            local group=$1 filter name code=0
+            shift
+            local settings=()
+            while [[ "$1" != -- ]]; do settings+=("$1"); shift; done
+            shift
+            filter=$(IFS='|'; printf '%s' "$*")
+            echo "::group::Synthetic renders: $group"
+            env -i PATH="$PATH" HOME="$home" CFFIXED_USER_HOME="$home" \
+              CLAUDEXOR_CONFIG_DIR="$home/config" TMPDIR="$scratch/" TERM=dumb NO_COLOR=1 LANG=en_US.UTF-8 \
+              "${settings[@]}" swift test --no-parallel --filter "$filter" 2>&1 | tee "$root/$group.log" || code=$?
+            echo '::endgroup::'
+            if (( code != 0 )); then echo "::error::$group Swift test exit $code"; status=1; fi
+            # SwiftPM can exit 0 for an empty filter or a disabled test.
+            for name in "$@"; do
+              if ! grep -Fq "Test $name() passed after " "$root/$group.log"; then
+                echo "::error::$group: no passed Swift Testing case $name"
+                status=1
+              fi
+            done
+          }
+
+          # These tests assert against NSApplication's process-global windows. Do not
+          # share their Swift Testing process with any test constructing an NSWindow.
+          render windowless \
+            CX_BROWSER_BADGE_RENDER_OUT="$extra/browser" \
+            CX_ACCOUNT_REFUSAL_RENDER_QA=1 CX_ACCOUNT_REFUSAL_RENDER_OUTPUT="$extra/account-refusal" \
+            CX_ACCOUNT_SCOPED_QUOTA_RENDER_QA=1 CX_ACCOUNT_SCOPED_QUOTA_RENDER_OUTPUT="$extra/account-scoped-quota" \
+            CX_CLAUDE_TURN_RENDER_QA=1 CX_CLAUDE_TURN_RENDER_OUTPUT="$extra/claude-turn" -- \
+            browserBadgeRendersWithoutAWindow theAccountsSurfaceRendersEveryEngineStateWithoutClipping \
+            accountsSurfaceShowsScopedScopeAndFreshnessWithoutPromotingTheTrigger liveCorrectionAndReloadedOutcome
+
+          render history-login \
+            CX_HISTORY_MOCKUP=1 CX_HISTORY_MOCKUP_OUTPUT="$root/history" \
+            CLAUDEXOR_LOGIN_SCREENSHOTS="$root/login" -- \
+            evictingSelectedProseClearsItsPresentationFocus tailTextFocusKeepsJumpHiddenAndClearingResumesFollowing \
+            renderHistoryMockups renderCredentialFreeRemoteLoginFixtures
+
+          render windowed \
+            C347_RENDER_QA=1 C347_RENDER_OUTPUT="$extra/safe-file" \
+            CX_STREAM_WINDOW=1 CX_STREAM_WINDOW_OUT="$extra/stream" \
+            CX_RESOURCE_RENDER_QA=1 CX_RESOURCE_RENDER_OUTPUT="$extra/resources" \
+            CX_PREPARED_RENDER_OUT="$extra/prepared" \
+            CX_RETAINED_RENDER_QA=1 CX_RETAINED_RENDER_OUTPUT="$extra/retained" \
+            CX_WEB_ACCESS_RENDER_OUT="$extra/web-access" \
+            CX_TOOL_ROW_RENDER_QA=1 CX_TOOL_ROW_RENDER_OUTPUT="$extra/tool-row" CX_TOOL_ROW_RENDER_PREFIX=proposed -- \
+            nativeMarkdownAndPassiveSourceRender switchedHistoryPaintsWhileStreamsHoldThePoolAndRunsAreSlow \
+            nativeResourcesWithTwentyFourAccounts nativeAccountCreditRows theTurnCardDrawsTheReceipt \
+            theFailureCardSurvivesTheReceipt retainedMarkdownRendersWithTerminalCauseAndArtifactAction \
+            runFactsRowRendersInLightAndDark backgroundCompletionInBothAppearances
+
+          shopt -s nullglob
+          check_pngs() {
+            local folder=$1 expected=$2 file count=0
+            for file in "$root/$folder"/*.png; do
+              if [[ -f "$file" && -s "$file" && ! -L "$file" ]]; then count=$((count + 1)); fi
+            done
+            printf '%s: %s PNGs (expected %s)\n' "$folder" "$count" "$expected"
+            if (( count != expected )); then echo "::error::$folder incomplete"; status=1; fi
+          }
+          check_pngs history 62
+          check_pngs login 16
+          check_pngs extra-renders/safe-file 8
+          check_pngs extra-renders/stream 3
+          check_pngs extra-renders/resources 34
+          check_pngs extra-renders/prepared 19
+          check_pngs extra-renders/prepared/failure-card 8
+          check_pngs extra-renders/retained 2
+          check_pngs extra-renders/browser 18
+          check_pngs extra-renders/web-access 42
+          check_pngs extra-renders/account-refusal 6
+          check_pngs extra-renders/account-scoped-quota 10
+          check_pngs extra-renders/claude-turn 7
+          check_pngs extra-renders/tool-row 18
+          exit "$status"
+
+      - name: Select bounded synthetic PNG evidence (also on failed assertions)
+        id: pictures
+        if: ${{ !cancelled() && (steps.renders.outcome == 'success' || steps.renders.outcome == 'failure') }}
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import os, sys
+          from pathlib import Path
+
+          temp = Path(sys.argv[1]).resolve()
+          root, stage = temp / "qa-851", temp / "qa-851-selected-png"
+          both = ("light", "dark")
+          def appearances(*scenes):
+              return [f"{scene}-{theme}" for scene in scenes for theme in both]
+
+          # Only known frames from committed fixtures. Never upload the runner
+          # home, raw logs, OCR text, or whole render directories.
+          selection = {
+              "history": appearances("05-before-earlier", "05-after-earlier", "16a-code-wrap-420-selected"),
+              "login": ("codex-light-420", "agy-dark-610"),
+              "extra-renders/safe-file": ("markdown-formatted-dark", "markdown-render-cap"),
+              "extra-renders/stream": ("1-previous-thread", "3-after-runs-answer"),
+              "extra-renders/resources": ("cursor-source-details-dark", "credits-positive-balance-unavailable-light"),
+              "extra-renders/prepared": ("turncard-live-partial-dark-req420",),
+              "extra-renders/prepared/failure-card": ("turncard-failed-live-notice-light-req900",),
+              "extra-renders/retained": appearances("retained"),
+              "extra-renders/browser": appearances("codexBrowserFailed"),
+              "extra-renders/web-access": appearances("browserClosedOnly"),
+              "extra-renders/account-refusal": appearances("proposed-opt-in", "now-older-engine", "read-failed"),
+              "extra-renders/account-scoped-quota": appearances("healthy-scoped", "account-wide-control", "stale-selected-window", "stale-group", "unknown-scoped"),
+              "extra-renders/claude-turn": ("first-active", "corrected-active", "clipped-live", "reloaded-active", "reloaded-done", "matching-terminal-output", "reloaded-cancelled"),
+              "extra-renders/tool-row": appearances(*(f"proposed-{scene}-w{width}" for scene in ("mid-run", "settled", "negative-reports") for width in (680, 420, 320))),
+          }
+          stage.mkdir()
+          total = kept = missed = 0
+          for folder, names in selection.items():
+              for name in names:
+                  rel = Path(folder) / (name + ".png")
+                  source = root / rel
+                  try:
+                      if source.resolve() != source or not source.is_file():
+                          raise ValueError("missing or not a plain file in the render directory")
+                      size = source.stat().st_size
+                      if total + size > 60_000_000:
+                          raise ValueError("60 MB PNG budget exceeded")
+                      with source.open("rb") as stream:
+                          if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+                              raise ValueError("not a PNG")
+                      target = stage / rel
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      source.rename(target)  # same runner-temp volume; no partial staged PNG
+                  except (OSError, ValueError) as error:
+                      print(f"::error::{rel}: {error}")
+                      missed += 1
+                  else:
+                      kept += 1
+                      total += size
+          print(f"Selected {kept} synthetic PNGs, {total} bytes, {missed} unavailable")
+          if kept:
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write("available=true\n")
+          sys.exit(bool(missed))
+          PY
+
+      - name: Keep the synthetic pictures
+        if: ${{ !cancelled() && steps.pictures.outputs.available == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-851-macos-renders
+          path: ${{ runner.temp }}/qa-851-selected-png
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: One short round against the base
+        id: benchmark
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          status="$(git status --porcelain --untracked-files=all)"
+          printf 'Pre-benchmark git status (empty means clean):\n%s\n' "$status"
+          [[ -z "$status" ]] || { echo '::error::benchmark requires the unmodified snapshot'; exit 1; }
+          mkdir -p "$RUNNER_TEMP/qa-851/benchmark" "$RUNNER_TEMP/bench-real"
+          ln -s "$RUNNER_TEMP/bench-real" "$RUNNER_TEMP/bench-link"
+          export OUT="$RUNNER_TEMP/qa-851/benchmark/daemon-load.json"
+          trap 'if [[ -s "$OUT" ]]; then echo "available=true" >> "$GITHUB_OUTPUT"; fi' EXIT
+          TMPDIR="$RUNNER_TEMP/bench-link" node scripts/daemon-load-bench.mjs --base "$BASE_SHA" --seconds 1 --rounds 1 --out "$OUT"
+          node <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          const { base, candidate, candidateDirty, trials } = JSON.parse(
+            require("node:fs").readFileSync(process.env.OUT, "utf8"),
+          );
+          console.log(`base ${base}, candidate ${candidate}, uncommitted changes: ${candidateDirty}\n`);
+          if (candidateDirty || base !== process.env.BASE_SHA || candidate !== process.env.EXPECTED_CANDIDATE || trials.length !== 2) throw Error('wrong trial pair');
+          console.log("| build | worker | reads | writes |\n| --- | --- | --- | --- |");
+          for (const { label, loops, reads, writes } of trials) {
+            const details = loops
+              .flatMap((loop) => loop.workerSections)
+              .filter(({ operation }) => operation === "control.run_detail");
+            const worker = details.reduce((sum, { count }) => sum + count, 0);
+            if (worker !== 60 || reads !== 60 || writes !== 200) throw Error(`incomplete worker trial ${label}: ${worker}/${reads}/${writes}`);
+            console.log(`| ${label} | ${worker} | ${reads} | ${writes} |`);
+          }
+          EOF
+
+      - name: Keep the measurements
+        if: ${{ !cancelled() && steps.benchmark.outputs.available == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-851-daemon-load
+          path: ${{ runner.temp }}/qa-851/benchmark/*.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show the row check distinguishes centered from trailing alignment
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: apps/macos/ClaudexorApp
+        run: |
+          set -eu
+          file=Sources/ClaudexorApp/DelegationRows.swift
+          filter=delegatedRowPinsFlexibleTitleBetweenFixedTrailingClusters
+          swift test --filter "$filter" 2>&1 | tee "$RUNNER_TEMP/base.log"
+          grep -E "$filter.*passed" "$RUNNER_TEMP/base.log"
+          git diff --exit-code -- "$file"
+          trap 'git restore --worktree -- "$file"' EXIT
+          python3 - "$file" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1]); data = p.read_text()
+          anchor = 'width: DelegatedRunRowLayout.phaseWidth, alignment: .trailing'
+          assert data.count(anchor) == 1
+          p.write_text(data.replace(anchor, anchor.replace('.trailing', '.center')))
+          PY
+          if swift test --filter "$filter" > "$RUNNER_TEMP/changed.log" 2>&1; then echo 'undetected alignment change'; exit 1; fi
+          cat "$RUNNER_TEMP/changed.log"
+          grep -E "$filter.*(recorded an issue|failed)" "$RUNNER_TEMP/changed.log"
+          grep -E 'DelegationPresentationTests.swift:[0-9]+.*(Expectation failed|Requirement failed)' "$RUNNER_TEMP/changed.log"
